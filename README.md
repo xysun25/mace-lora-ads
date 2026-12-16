@@ -1,3 +1,21 @@
+# MACE-LoRA-ads
+
+This repository is a fork of [MACE](https://github.com/ACEsuit/mace) (v0.3.15, upstream commit `667eee4`) that adds:
+
+- **LoRA fine-tuning** of MACE foundation models with realignment of the atomic reference energies (E0)
+- **Fixed-atom force masking** and per-atom force weights for slab/adsorbate data
+- **On-the-fly adsorption-energy benchmark** evaluated during training
+
+Usage of the new options is documented in [README_revised.md](README_revised.md).
+
+This code accompanies: X. Sun and M. Iannuzzi, *Parameter-efficient fine-tuning of universal machine-learning interatomic potentials across DFT frameworks for surface catalysis* (in preparation).
+
+---
+
+*The original MACE README follows below.*
+
+---
+
 # <span style="font-size:larger;">MACE</span>
 
 [![GitHub release](https://img.shields.io/github/release/ACEsuit/mace.svg)](https://GitHub.com/ACEsuit/mace/releases/)
