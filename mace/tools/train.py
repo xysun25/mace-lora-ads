@@ -146,6 +146,26 @@ def valid_err_log(
         )
 
 
+def _record_checkpoint_for_benchmark(
+    adsorption_benchmark_fn, checkpoint_handler, epoch, model, ema, event
+) -> None:
+    """If the adsorption benchmark is active, log the checkpoint just written
+    (path + weight fingerprint) so benchmark rows can be matched to files."""
+    hook = getattr(adsorption_benchmark_fn, "record_checkpoint", None)
+    if hook is None:
+        return
+    try:
+        hook(
+            epoch,
+            getattr(checkpoint_handler.io, "old_path", None),
+            model,
+            weights_source="ema" if ema is not None else "raw",
+            event=event,
+        )
+    except Exception as e:  # pylint: disable=broad-except
+        logging.debug(f"record_checkpoint failed: {e}")
+
+
 def train(
     model: torch.nn.Module,
     loss_fn: torch.nn.Module,
@@ -292,8 +312,17 @@ def train(
                     except Exception as e:  # pylint: disable=broad-except
                         logging.debug(f"Plotting failed: {e}")
                 if adsorption_benchmark_fn is not None and rank == 0:
+                    # Reporting only: the result is never used for checkpoint
+                    # selection or early stopping (those use valid_loss).
                     try:
-                        adsorption_benchmark_fn(epoch, model_to_evaluate)
+                        if getattr(adsorption_benchmark_fn, "accepts_weights_source", False):
+                            adsorption_benchmark_fn(
+                                epoch,
+                                model_to_evaluate,
+                                weights_source="ema" if ema is not None else "raw",
+                            )
+                        else:
+                            adsorption_benchmark_fn(epoch, model_to_evaluate)
                     except Exception as e:  # pylint: disable=broad-except
                         logging.warning(f"Adsorption benchmark failed at epoch {epoch}: {e}")
                 valid_loss = (
@@ -328,6 +357,10 @@ def train(
                                 epochs=epoch,
                                 keep_last=True,
                             )
+                            _record_checkpoint_for_benchmark(
+                                adsorption_benchmark_fn, checkpoint_handler, epoch,
+                                model, ema, event="checkpoint_saved(save_all)",
+                            )
                 else:
                     lowest_loss = valid_loss
                     patience_counter = 0
@@ -339,6 +372,10 @@ def train(
                             state=CheckpointState(model, optimizer, lr_scheduler),
                             epochs=epoch,
                             keep_last=keep_last,
+                        )
+                        _record_checkpoint_for_benchmark(
+                            adsorption_benchmark_fn, checkpoint_handler, epoch,
+                            model, ema, event="checkpoint_saved(new_lowest_valid_loss)",
                         )
                         keep_last = False or save_all_checkpoints
         if distributed:
@@ -592,6 +629,19 @@ def evaluate(
     return avg_loss, aux
 
 
+def _free_atom_mask(batch) -> Optional[torch.Tensor]:
+    """Boolean [n_atoms] mask of free (fixed == 0) atoms, or None if ``batch``
+    has no ``fixed`` attribute. Same semantics as
+    ``mace.modules.loss.get_free_atom_mask`` (kept local to avoid a circular
+    import between mace.tools and mace.modules)."""
+    fixed = getattr(batch, "fixed", None)
+    if fixed is None:
+        return None
+    if fixed.dim() > 1:
+        fixed = fixed.squeeze(-1)
+    return fixed == 0
+
+
 class MACELoss(Metric):
     def __init__(self, loss_fn: torch.nn.Module):
         super().__init__()
@@ -639,32 +689,31 @@ class MACELoss(Metric):
                 batch, self.delta_es, batch.weight, batch.energy_weight
             )
         if output.get("forces") is not None and batch.forces is not None:
-            has_fixed = hasattr(batch, "fixed") and batch.fixed is not None
-            if has_fixed:
-                # Only include free (non-fixed) atoms in force metrics
-                fixed = batch.fixed
-                if fixed.dim() > 1:
-                    fixed = fixed.squeeze(-1)
-                free_mask = fixed == 0  # [n_atoms]
-                ref_forces = batch.forces[free_mask]
-                pred_forces = output["forces"][free_mask]
-                self.fs.append(ref_forces.reshape(-1))
-                self.delta_fs.append((ref_forces - pred_forces).reshape(-1))
-                if ref_forces.numel() > 0:
-                    self.Fs_computed += 1.0
-                else:
-                    self.delta_fs.pop()
-                    self.fs.pop()
-            else:
-                self.fs.append(batch.forces)
-                self.delta_fs.append(batch.forces - output["forces"])
-                self.Fs_computed += filter_nonzero_weight(
-                    batch,
-                    self.delta_fs,
-                    batch.weight,
-                    batch.forces_weight,
-                    spread_atoms=True,
+            # Force metrics (MAE/RMSE/q95 of force components) are computed over
+            # atoms that are (i) free, i.e. not flagged in ``batch.fixed``, and
+            # (ii) belong to a configuration with weight * forces_weight > 0
+            # (same per-config filter as upstream ``filter_nonzero_weight``).
+            # ``fs`` (reference forces, used only for the relative metrics) is
+            # filtered by the free-atom mask only, mirroring upstream where
+            # ``fs`` is not weight-filtered. Both lists hold 1-D tensors of
+            # force components so batches with and without ``fixed`` can be
+            # concatenated; all downstream metrics are element-wise means, so
+            # flattening does not change their values.
+            n_per_graph = batch.ptr[1:] - batch.ptr[:-1]
+            free_mask = _free_atom_mask(batch)
+            if free_mask is None:
+                free_mask = torch.ones(
+                    batch.forces.shape[0], dtype=torch.bool, device=batch.forces.device
                 )
+            atom_cfg_weight = torch.repeat_interleave(
+                batch.weight * batch.forces_weight, n_per_graph
+            )
+            keep_mask = free_mask & (atom_cfg_weight > 0)
+            self.fs.append(batch.forces[free_mask].reshape(-1))
+            delta_f = (batch.forces - output["forces"])[keep_mask].reshape(-1)
+            if delta_f.numel() > 0:
+                self.delta_fs.append(delta_f)
+                self.Fs_computed += 1.0
         if output.get("stress") is not None and batch.stress is not None:
             self.delta_stress.append(batch.stress - output["stress"])
             self.stress_computed += filter_nonzero_weight(

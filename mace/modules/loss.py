@@ -117,19 +117,97 @@ def weighted_mean_squared_virials(
 # ------------------------------------------------------------------------------
 
 
-def _get_free_atom_mask(ref: Batch) -> Optional[torch.Tensor]:
+# ------------------------------------------------------------------------------
+# Fixed-atom masking and per-atom force weights (fork additions)
+#
+# Two optional per-atom fields are read from the batch:
+#   * ``fixed``              [n_atoms] long, 1 = constrained (excluded), 0 = free
+#   * ``atom_forces_weight`` [n_atoms, 1] float, multiplicative per-atom weight
+# ``AtomicData.from_config`` always sets both (defaults: zeros / ones), so a
+# dataset without these arrays reproduces upstream MACE behaviour.
+#
+# Which force losses honour them (``--loss`` name in brackets):
+#   mean_squared_error_forces [weighted (default), forces_only, stress, virials,
+#       energy_forces_dipole]                    fixed: yes  atom weight: x w_i
+#   mean_normed_error_forces [l1l2energyforces]  fixed: yes  atom weight: x w_i
+#   conditional_mse_forces [no loss module]      fixed: yes  atom weight: x w_i
+#   WeightedHuberEnergyForcesStressLoss [huber]  fixed: yes  atom weight: x w_i
+#       on the element-wise Huber loss (upstream ignores per-config weights
+#       here; that is unchanged)
+#   UniversalLoss [universal; forced when multihead fine-tuning is active]
+#                                                fixed: yes  atom weight: input
+#       scaling huber(w_c*w_i*F_ref, w_c*w_i*F_pred) -- the convention
+#       upstream uses for the per-config forces_weight. In the quadratic regime
+#       this is a factor (w_c*w_i)^2, and the force-magnitude regime thresholds
+#       of conditional_huber_forces see the *weighted* reference force.
+#   DipoleSingleLoss / DipolePolarLoss: no force term.
+# Reduction: mean over the elements of the *free* atoms in the batch (force
+# components for MSE/Huber, per-atom norms for the L2-norm loss). The weights
+# are not renormalised.
+# ------------------------------------------------------------------------------
+
+
+def get_free_atom_mask(ref: Batch) -> Optional[torch.Tensor]:
     """Return boolean mask [n_atoms] for free (non-fixed) atoms, or None if unavailable."""
-    if hasattr(ref, "fixed") and ref.fixed is not None:
-        fixed = ref.fixed
-        if fixed.dim() > 1:
-            fixed = fixed.squeeze(-1)
-        return fixed == 0
-    return None
+    fixed = getattr(ref, "fixed", None)
+    if fixed is None:
+        return None
+    if fixed.dim() > 1:
+        fixed = fixed.squeeze(-1)
+    return fixed == 0
+
+
+# Backwards-compatible private alias (name used by earlier commits of this fork).
+_get_free_atom_mask = get_free_atom_mask
+
+
+def get_atom_forces_weight(ref: Batch, like: torch.Tensor) -> torch.Tensor:
+    """Per-atom force weight as [n_atoms, 1]; ones if ``atom_forces_weight`` is absent."""
+    w = getattr(ref, "atom_forces_weight", None)
+    if w is None:
+        return torch.ones((like.shape[0], 1), dtype=like.dtype, device=like.device)
+    if w.dim() == 1:
+        w = w.unsqueeze(-1)
+    return w.to(dtype=like.dtype)
+
+
+def _reduce_masked(raw_loss: torch.Tensor, ddp: Optional[bool] = None) -> torch.Tensor:
+    """``reduce_loss`` that is safe for an empty (fully masked) tensor.
+
+    Identical to :func:`reduce_loss` whenever ``raw_loss`` is non-empty. For an
+    empty tensor it returns 0 (non-DDP) instead of NaN; under DDP it still
+    takes part in the ``all_reduce`` (so a rank whose batch contains only fixed
+    atoms cannot deadlock the others) and returns 0 if the global count is 0.
+    """
+    ddp = is_ddp_enabled() if ddp is None else ddp
+    if ddp and dist.is_initialized():
+        world_size = dist.get_world_size()
+        loss_sum = raw_loss.sum()
+        total_samples = torch.tensor(
+            raw_loss.numel(), device=raw_loss.device, dtype=raw_loss.dtype
+        )
+        dist.all_reduce(total_samples, op=dist.ReduceOp.SUM)
+        if total_samples.item() == 0:
+            return loss_sum * 0.0
+        return loss_sum * world_size / total_samples
+    if raw_loss.numel() == 0:
+        return raw_loss.sum()
+    return raw_loss.mean()
 
 
 def mean_squared_error_forces(
     ref: Batch, pred: TensorDict, ddp: Optional[bool] = None
 ) -> torch.Tensor:
+    """Weighted force MSE over free atoms.
+
+    L_F = 1/(3*N_free) * sum_{i free} sum_{a=x,y,z}
+          w_c(i) * wF_c(i) * w_i * (F_ref[i,a] - F_pred[i,a])^2
+    with c(i) the configuration of atom i, w_c = ``weight``, wF_c =
+    ``forces_weight`` (both per config) and w_i = ``atom_forces_weight``.
+    N_free counts the free atoms of *all* configurations in the batch:
+    zero-weight configurations add zeros to the numerator but are counted in
+    the denominator, as upstream MACE does for all atoms.
+    """
     # Repeat per-graph weights to per-atom level.
     configs_weight = torch.repeat_interleave(
         ref.weight, ref.ptr[1:] - ref.ptr[:-1]
@@ -137,35 +215,32 @@ def mean_squared_error_forces(
     configs_forces_weight = torch.repeat_interleave(
         ref.forces_weight, ref.ptr[1:] - ref.ptr[:-1]
     ).unsqueeze(-1)
-    # Use per-atom force weight if available, otherwise fall back to 1.0
-    if hasattr(ref, "atom_forces_weight") and ref.atom_forces_weight is not None:
-        atom_forces_weight = ref.atom_forces_weight  # [n_atoms, 1]
-    else:
-        atom_forces_weight = torch.ones_like(configs_weight)
+    atom_forces_weight = get_atom_forces_weight(ref, configs_weight)  # [n_atoms, 1]
     raw_loss = (
         configs_weight
         * configs_forces_weight
         * atom_forces_weight
         * torch.square(ref["forces"] - pred["forces"])
     )
-    free_mask = _get_free_atom_mask(ref)
+    free_mask = get_free_atom_mask(ref)
     if free_mask is not None:
         raw_loss = raw_loss[free_mask]
-        if raw_loss.numel() == 0:
-            return raw_loss.sum()
-    return reduce_loss(raw_loss, ddp)
+    return _reduce_masked(raw_loss, ddp)
 
 
 def mean_normed_error_forces(
     ref: Batch, pred: TensorDict, ddp: Optional[bool] = None
 ) -> torch.Tensor:
+    """Mean over free atoms of w_i * ||F_ref[i] - F_pred[i]||_2.
+
+    Upstream MACE applies no per-config weights in this loss; that is unchanged.
+    """
     raw_loss = torch.linalg.vector_norm(ref["forces"] - pred["forces"], ord=2, dim=-1)
-    free_mask = _get_free_atom_mask(ref)
+    raw_loss = raw_loss * get_atom_forces_weight(ref, raw_loss.unsqueeze(-1)).squeeze(-1)
+    free_mask = get_free_atom_mask(ref)
     if free_mask is not None:
         raw_loss = raw_loss[free_mask]
-        if raw_loss.numel() == 0:
-            return raw_loss.sum()
-    return reduce_loss(raw_loss, ddp)
+    return _reduce_masked(raw_loss, ddp)
 
 
 # ------------------------------------------------------------------------------
@@ -230,13 +305,12 @@ def conditional_mse_forces(
     se[c2] = torch.square(err[c2]) * factors[1]
     se[c3] = torch.square(err[c3]) * factors[2]
     se[~(c1 | c2 | c3)] = torch.square(err[~(c1 | c2 | c3)]) * factors[3]
-    raw_loss = configs_weight * configs_forces_weight * se
-    free_mask = _get_free_atom_mask(ref)
+    atom_forces_weight = get_atom_forces_weight(ref, configs_weight)
+    raw_loss = configs_weight * configs_forces_weight * atom_forces_weight * se
+    free_mask = get_free_atom_mask(ref)
     if free_mask is not None:
         raw_loss = raw_loss[free_mask]
-        if raw_loss.numel() == 0:
-            return raw_loss.sum()
-    return reduce_loss(raw_loss, ddp)
+    return _reduce_masked(raw_loss, ddp)
 
 
 def conditional_huber_forces(
@@ -266,7 +340,9 @@ def conditional_huber_forces(
     se[c4] = torch.nn.functional.huber_loss(
         ref_forces[c4], pred_forces[c4], reduction="none", delta=factors[3]
     )
-    return reduce_loss(se, ddp)
+    # identical to reduce_loss for non-empty input; returns 0 (not NaN) when
+    # all atoms of the batch were removed by the fixed-atom mask
+    return _reduce_masked(se, ddp)
 
 
 # ------------------------------------------------------------------------------
@@ -377,9 +453,25 @@ class WeightedHuberEnergyForcesStressLoss(torch.nn.Module):
         self, ref: Batch, pred: TensorDict, ddp: Optional[bool] = None
     ) -> torch.Tensor:
         num_atoms = ref.ptr[1:] - ref.ptr[:-1]
-        free_mask = _get_free_atom_mask(ref)
+        free_mask = get_free_atom_mask(ref)
         ref_forces = ref["forces"] if free_mask is None else ref["forces"][free_mask]
         pred_forces = pred["forces"] if free_mask is None else pred["forces"][free_mask]
+        atom_w = get_atom_forces_weight(ref, ref["forces"])
+        if free_mask is not None:
+            atom_w = atom_w[free_mask]
+        if not bool(torch.all(atom_w == 1.0)):
+            # Per-atom weights present: weight the element-wise Huber loss,
+            # mean over free-atom force components. With all weights == 1 the
+            # original (upstream) code path below is used unchanged.
+            loss_forces = _reduce_masked(
+                atom_w
+                * torch.nn.functional.huber_loss(
+                    ref_forces, pred_forces, reduction="none", delta=self.huber_delta
+                ),
+                ddp,
+            )
+        else:
+            loss_forces = None
         if ddp:
             loss_energy = torch.nn.functional.huber_loss(
                 ref["energy"] / num_atoms,
@@ -388,10 +480,11 @@ class WeightedHuberEnergyForcesStressLoss(torch.nn.Module):
                 delta=self.huber_delta,
             )
             loss_energy = reduce_loss(loss_energy, ddp)
-            loss_forces = torch.nn.functional.huber_loss(
-                ref_forces, pred_forces, reduction="none", delta=self.huber_delta
-            )
-            loss_forces = reduce_loss(loss_forces, ddp)
+            if loss_forces is None:
+                loss_forces = torch.nn.functional.huber_loss(
+                    ref_forces, pred_forces, reduction="none", delta=self.huber_delta
+                )
+                loss_forces = _reduce_masked(loss_forces, ddp)
             loss_stress = torch.nn.functional.huber_loss(
                 ref["stress"], pred["stress"], reduction="none", delta=self.huber_delta
             )
@@ -403,7 +496,9 @@ class WeightedHuberEnergyForcesStressLoss(torch.nn.Module):
                 reduction="mean",
                 delta=self.huber_delta,
             )
-            if ref_forces.numel() > 0:
+            if loss_forces is not None:
+                pass  # per-atom-weighted Huber computed above
+            elif ref_forces.numel() > 0:
                 loss_forces = torch.nn.functional.huber_loss(
                     ref_forces, pred_forces, reduction="mean", delta=self.huber_delta
                 )
@@ -453,13 +548,12 @@ class UniversalLoss(torch.nn.Module):
         configs_forces_weight = torch.repeat_interleave(
             ref.forces_weight, ref.ptr[1:] - ref.ptr[:-1]
         ).unsqueeze(-1)
-        # Apply per-atom force weight if available
-        if hasattr(ref, "atom_forces_weight") and ref.atom_forces_weight is not None:
-            atom_forces_weight = ref.atom_forces_weight  # [n_atoms, 1]
-        else:
-            atom_forces_weight = torch.ones_like(configs_forces_weight)
+        # Per-atom force weight (ones if absent). NOTE: applied as *input
+        # scaling* of the Huber arguments, following the upstream convention for
+        # the per-config forces_weight in this loss (see module comment above).
+        atom_forces_weight = get_atom_forces_weight(ref, configs_forces_weight)
         # Apply fixed atom mask: exclude constrained atoms from force loss
-        free_mask = _get_free_atom_mask(ref)
+        free_mask = get_free_atom_mask(ref)
         weighted_ref_forces = configs_forces_weight * atom_forces_weight * ref["forces"]
         weighted_pred_forces = configs_forces_weight * atom_forces_weight * pred["forces"]
         if free_mask is not None:

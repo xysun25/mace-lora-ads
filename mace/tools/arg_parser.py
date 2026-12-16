@@ -1193,6 +1193,31 @@ def build_default_arg_parser() -> argparse.ArgumentParser:
         type=str,
         default=None,
     )
+    parser.add_argument(
+        "--adsorption_sites",
+        help="Comma-separated list of sites to evaluate in the adsorption benchmark, "
+             "applied to every system (e.g. 'opt_3,opt_7' or 'site_03,site_07'). "
+             "Overrides any per-system 'sites' field. Default None: all opt_* sites.",
+        type=str,
+        default=None,
+    )
+    parser.add_argument(
+        "--adsorption_sites_key",
+        help="Name of a per-system field in --adsorption_benchmark_config that lists "
+             "the sites to evaluate, e.g. 'valid_sites' to benchmark only held-out "
+             "sites. Systems without that field are skipped. Default None: use the "
+             "per-system 'sites' field if present, otherwise all sites.",
+        type=str,
+        default=None,
+    )
+    parser.add_argument(
+        "--adsorption_hartree_to_ev",
+        help="Hartree->eV factor for CP2K energies of the benchmark structures. "
+             "Default 27.2114 (historical value of this fork); CODATA 2018 / ASE is "
+             "27.211386245988. Use the same factor as for the training data.",
+        type=float,
+        default=27.2114,
+    )
     return parser
 
 

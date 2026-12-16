@@ -942,11 +942,21 @@ def run(args) -> None:
 
     # Build adsorption benchmark callback if requested
     def _parse_adsorption_combos(spec):
-        """Split a comma-separated --adsorption_combos string into a list of tags (or None)."""
+        """Split a comma-separated --adsorption_combos string (or a list of such
+        strings) into a list of tags (or None)."""
         if not spec:
             return None
+        if isinstance(spec, (list, tuple)):
+            spec = ",".join(str(x) for x in spec)
         tags = [t.strip() for t in spec.split(",") if t.strip()]
         return tags or None
+
+    ads_common_kwargs = dict(
+        sites=_parse_adsorption_combos(getattr(args, "adsorption_sites", None)),
+        sites_key=getattr(args, "adsorption_sites_key", None),
+        hartree_to_ev=getattr(args, "adsorption_hartree_to_ev", 27.2114),
+        run_tag=tag,
+    )
 
     adsorption_benchmark_fn = None
     if getattr(args, "adsorption_benchmark", False) or getattr(args, "adsorption_benchmark_config", None) is not None:
@@ -957,7 +967,9 @@ def run(args) -> None:
         # Multi-system mode: JSON config file
         config_path = getattr(args, "adsorption_benchmark_config", None)
         if config_path is not None:
-            import json
+            # NOTE: no local ``import json`` here -- it made ``json`` a local
+            # name of run() and broke json.dumps() at model export whenever
+            # --adsorption_benchmark_config was not given (UnboundLocalError).
             try:
                 with open(config_path) as f:
                     systems = json.load(f)
@@ -984,6 +996,7 @@ def run(args) -> None:
                         e_ref_gas=getattr(args, "adsorption_e_ref_gas", 0.0),
                         pred_ads=getattr(args, "pred_ads", False),
                         combos=_parse_adsorption_combos(getattr(args, "adsorption_combos", None)),
+                        **ads_common_kwargs,
                     )
             except Exception as exc:
                 logging.warning(
@@ -1020,6 +1033,7 @@ def run(args) -> None:
                     e_ref_gas=getattr(args, "adsorption_e_ref_gas", 0.0),
                     pred_ads=getattr(args, "pred_ads", False),
                     combos=_parse_adsorption_combos(getattr(args, "adsorption_combos", None)),
+                    **ads_common_kwargs,
                 )
 
         if adsorption_benchmark_fn is not None:
@@ -1169,6 +1183,24 @@ def run(args) -> None:
             if args.save_cpu:
                 model_to_save = model_to_save.to("cpu")
             torch.save(model_to_save, model_path)
+            if adsorption_benchmark_fn is not None and hasattr(
+                adsorption_benchmark_fn, "record_checkpoint"
+            ):
+                # Link the exported model to the checkpoint epoch it was loaded
+                # from. The fingerprint is that of the (unmerged) checkpoint
+                # weights, i.e. directly comparable with the benchmark CSVs.
+                try:
+                    adsorption_benchmark_fn.record_checkpoint(
+                        epoch,
+                        model_path,
+                        model,
+                        weights_source="checkpoint",
+                        event="final_model_export"
+                        + ("(stage_two)" if swa_eval else "")
+                        + ("(lora_merged)" if args.lora else ""),
+                    )
+                except Exception as e:  # pylint: disable=broad-except
+                    logging.debug(f"record_checkpoint(final) failed: {e}")
             extra_files = {
                 "commit.txt": commit.encode("utf-8") if commit is not None else b"",
                 "config.yaml": json.dumps(

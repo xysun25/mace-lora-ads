@@ -4,6 +4,7 @@
 # Runs after each training epoch to track adsorption energy prediction quality
 ###########################################################################################
 
+import hashlib
 import logging
 import re
 from copy import deepcopy
@@ -15,7 +16,18 @@ import pandas as pd
 
 logger = logging.getLogger(__name__)
 
-HA_TO_EV = 27.2114  # Hartree → eV (CP2K PDB energies are in Hartree)
+# Hartree → eV for the CP2K PDB REMARK energies of the benchmark structures.
+# NOTE: 27.2114 is the historical default of this module and is kept so that
+# existing results are reproducible. CODATA 2018 / ASE ``units.Hartree`` is
+# 27.211386245988 eV, which is what ftMLPs/script/build_dataset.py used for the
+# *training* energies. In the mixed combos (slab-dft / gas-dft) the MLFF total
+# energy is combined with DFT reference energies converted with this constant,
+# so a mismatch adds a systematic offset of E_total[Ha] * (k_train - k_bench)
+# to every adsorption error (MLFF - DFT). E_total < 0 and k_train - k_bench =
+# -1.375e-5 eV/Ha, so the offset is positive (about +0.033 eV at -2400 Ha). Pass ``hartree_to_ev`` (CLI:
+# --adsorption_hartree_to_ev) to use a consistent value.
+HA_TO_EV = 27.2114
+HA_TO_EV_CODATA2018 = 27.211386245988
 
 
 # ─── Fixed-atom detection ─────────────────────────────────────────────────────
@@ -121,8 +133,8 @@ def get_fixed_atoms(atoms, structure_dir: Optional[Path] = None) -> List[int]:
 
 # ─── DFT data loading ─────────────────────────────────────────────────────────
 
-def extract_cp2k_pdb_energy(pdb_path: Path) -> float:
-    """Extract the final optimized energy from a CP2K PDB trajectory REMARK line."""
+def extract_cp2k_pdb_energy(pdb_path: Path, hartree_to_ev: float = HA_TO_EV) -> float:
+    """Extract the final optimized energy from a CP2K PDB trajectory REMARK line (eV)."""
     last_energy = None
     with open(pdb_path) as f:
         for line in f:
@@ -131,7 +143,7 @@ def extract_cp2k_pdb_energy(pdb_path: Path) -> float:
                 last_energy = float(m.group(1))
     if last_energy is None:
         raise ValueError(f"No energy REMARK found in {pdb_path}")
-    return last_energy * HA_TO_EV
+    return last_energy * hartree_to_ev
 
 
 def _find_pdb(directory: Path) -> Optional[Path]:
@@ -194,10 +206,62 @@ def _normalize_gas_refs(sys_def: Dict) -> List[Tuple[Path, float]]:
     )
 
 
+def _site_aliases(opt_dir_name: str) -> set:
+    """All accepted spellings of one site: 'opt_4', 'site_04', 'site_4', '4'."""
+    idx = int(opt_dir_name.split("_")[1])
+    return {opt_dir_name, f"site_{idx:02d}", f"site_{idx}", str(idx)}
+
+
+def select_sites(adsorption_configs: List[Dict], sites) -> List[Dict]:
+    """Keep only the adsorption configs whose site is listed in *sites*.
+
+    ``sites`` may contain opt_dir names ('opt_4'), site labels ('site_04') or
+    integers (4). ``None`` keeps everything. Unknown entries raise ValueError so
+    that a typo cannot silently shrink the evaluation set.
+    """
+    if sites is None:
+        return adsorption_configs
+    wanted = {str(x).strip() for x in sites}
+    known = set()
+    for cfg in adsorption_configs:
+        known |= _site_aliases(cfg["opt_dir"])
+    unknown = sorted(wanted - known)
+    if unknown:
+        raise ValueError(
+            f"requested site(s) {unknown} not found among "
+            f"{sorted(c['opt_dir'] for c in adsorption_configs)}"
+        )
+    return [c for c in adsorption_configs if _site_aliases(c["opt_dir"]) & wanted]
+
+
+def model_fingerprint(model) -> str:
+    """Short SHA-256 over the model state_dict (names, dtypes, shapes, values).
+
+    Identical weights give an identical fingerprint, so a benchmark row can be
+    matched to a checkpoint written at the same epoch (see
+    ``checkpoint_index.csv``). Note that a LoRA model and its merged export
+    (``*.model``) have different state_dicts and therefore different
+    fingerprints.
+    """
+    h = hashlib.sha256()
+    for name, t in sorted(model.state_dict().items()):
+        h.update(name.encode())
+        if hasattr(t, "detach"):
+            arr = t.detach().cpu().contiguous()
+            h.update(str(arr.dtype).encode())
+            h.update(str(tuple(arr.shape)).encode())
+            h.update(arr.numpy().tobytes())
+        else:  # non-tensor extra state
+            h.update(repr(t).encode())
+    return h.hexdigest()[:16]
+
+
 def load_adsorption_system(
     surface_dir: Path,
     ads_dir: Path,
     gas_refs: List[Tuple[Path, float]],
+    sites=None,
+    hartree_to_ev: float = HA_TO_EV,
 ):
     """
     Load DFT structures and compute reference adsorption energies.
@@ -222,6 +286,11 @@ def load_adsorption_system(
         molecular reference, a fractional coef for atomic references
         (½·H₂ for adsorbed H), or several terms for a composite reference
         (CO₂ + ½·H₂ for COOH).  Build this with :func:`_normalize_gas_refs`.
+    sites : list, optional
+        Restrict the adsorption structures to these sites (see
+        :func:`select_sites`). ``None`` (default) keeps all ``opt_*`` sites.
+    hartree_to_ev : float
+        Conversion factor for the CP2K energies (default :data:`HA_TO_EV`).
 
     Returns
     -------
@@ -242,7 +311,7 @@ def load_adsorption_system(
     # ── Load surface/slab ────────────────────────────────────────────────────
     slab_dir = _resolve_structure_dir(surface_dir)
     slab_pdb = _find_pdb(slab_dir)
-    slab_energy = extract_cp2k_pdb_energy(slab_pdb)
+    slab_energy = extract_cp2k_pdb_energy(slab_pdb, hartree_to_ev)
     slab_atoms = ase_read(str(slab_pdb), index=-1)
     fixed_indices = get_fixed_atoms(slab_atoms, structure_dir=slab_dir)
     if fixed_indices:
@@ -264,7 +333,7 @@ def load_adsorption_system(
     for gdir, coef in gas_refs:
         gas_struct_dir = _resolve_structure_dir(Path(gdir))
         gas_pdb = _find_pdb(gas_struct_dir)
-        term_energy = extract_cp2k_pdb_energy(gas_pdb)
+        term_energy = extract_cp2k_pdb_energy(gas_pdb, hartree_to_ev)
         term_atoms = ase_read(str(gas_pdb), index=-1)
         gas_terms.append(
             {
@@ -299,7 +368,7 @@ def load_adsorption_system(
         if pdb_file is None:
             logger.warning(f"No *-pos-1.pdb in {opt_dir.name}, skipping")
             continue
-        energy = extract_cp2k_pdb_energy(pdb_file)
+        energy = extract_cp2k_pdb_energy(pdb_file, hartree_to_ev)
         atoms = ase_read(str(pdb_file), index=-1)
         # Apply the same fixed indices determined from the slab
         if fixed_indices:
@@ -315,6 +384,13 @@ def load_adsorption_system(
             }
         )
 
+    if sites is not None:
+        n_all = len(adsorption_configs)
+        adsorption_configs = select_sites(adsorption_configs, sites)
+        logger.info(
+            f"Site filter: keeping {len(adsorption_configs)}/{n_all} sites "
+            f"{[c['opt_dir'] for c in adsorption_configs]}"
+        )
     logger.info(f"Adsorption sites loaded: {len(adsorption_configs)}")
 
     structures = {
@@ -619,10 +695,38 @@ def make_adsorption_benchmark_fn(
     e_ref_gas: float = 0.0,
     pred_ads: bool = False,
     combos: Optional[List[str]] = None,
+    sites: Optional[List] = None,
+    sites_key: Optional[str] = None,
+    hartree_to_ev: float = HA_TO_EV,
+    run_tag: Optional[str] = None,
 ):
     """
-    Build and return a callback ``fn(epoch, model)`` for
+    Build and return a callback ``fn(epoch, model, weights_source=...)`` for
     :func:`mace.tools.train.train` (*adsorption_benchmark_fn*).
+
+    The callback only *reports* adsorption errors. Nothing in this module or in
+    ``train()`` uses them for model selection, early stopping or checkpointing:
+    checkpoints and the exported ``*.model`` are chosen by validation loss as
+    in upstream MACE. If adsorption errors are used afterwards to pick an
+    epoch, that selection is done on the benchmark set itself and should be
+    reported as such.
+
+    Provenance written to every per-structure CSV: ``epoch``,
+    ``model_fingerprint`` (see :func:`model_fingerprint`), ``weights_source``
+    ('ema' when evaluated inside the EMA averaging context, else 'raw'),
+    ``run_tag``, ``site_subset`` and ``hartree_to_ev``. Checkpoints written by
+    ``train()`` are logged with the same fingerprint in
+    ``{output_dir}/checkpoint_index.csv`` (via ``fn.record_checkpoint``), and
+    per-epoch MAE/RMSE are appended to
+    ``{output_dir}/adsorption_benchmark_summary.csv``.
+
+    Site selection (default: all ``opt_*`` sites, unchanged behaviour):
+
+    - ``sites``: a list applied to every system (overrides the config).
+    - ``sites_key``: name of a per-system config field holding the site list,
+      e.g. ``"valid_sites"`` to evaluate only held-out sites. Systems without
+      that field (or with an empty list) are skipped.
+    - otherwise a per-system ``"sites"`` field in the config, if present.
 
     Supports two calling modes:
 
@@ -695,11 +799,28 @@ def make_adsorption_benchmark_fn(
     loaded: List[Dict] = []  # [{name, structures, dft_df, out_dir}, ...]
     for sys_def in systems:
         name = sys_def.get("name", "unknown")
+        if sites is not None:
+            sys_sites, site_subset = list(sites), "cli:sites"
+        elif sites_key is not None:
+            sys_sites = sys_def.get(sites_key)
+            if not sys_sites:
+                logger.info(
+                    f"  [{name}] no '{sites_key}' entries — system skipped "
+                    "(site filter active)."
+                )
+                continue
+            site_subset = f"config:{sites_key}"
+        elif sys_def.get("sites") is not None:
+            sys_sites, site_subset = sys_def["sites"], "config:sites"
+        else:
+            sys_sites, site_subset = None, "all"
         try:
             structures, dft_df = load_adsorption_system(
                 surface_dir=Path(sys_def["surface_dir"]),
                 ads_dir=Path(sys_def["ads_dir"]),
                 gas_refs=_normalize_gas_refs(sys_def),
+                sites=sys_sites,
+                hartree_to_ev=hartree_to_ev,
             )
         except Exception as exc:
             logger.error(
@@ -716,6 +837,7 @@ def make_adsorption_benchmark_fn(
                 "dft_df": dft_df,
                 "out_dir": sys_out,
                 "n_sites": n_sites,
+                "site_subset": site_subset,
             }
         )
         logger.info(f"  [{name}] {n_sites} adsorption configs loaded → {sys_out}")
@@ -759,11 +881,43 @@ def make_adsorption_benchmark_fn(
                 "AdsorptionBenchmark: no requested combos matched; running all combos."
             )
 
-    def _benchmark_fn(epoch: int, model: "torch.nn.Module") -> None:
+    def _append_csv(path: Path, rows: List[Dict]) -> None:
+        if not rows:
+            return
+        df_rows = pd.DataFrame(rows)
+        df_rows.to_csv(path, mode="a", header=not path.exists(), index=False)
+
+    def _record_checkpoint(
+        epoch: int, path, model=None, weights_source: str = "unknown",
+        event: str = "checkpoint_saved",
+    ) -> None:
+        """Log a checkpoint written by train() with the same fingerprint as the CSVs."""
+        try:
+            fp = model_fingerprint(model) if model is not None else ""
+        except Exception as exc:  # pylint: disable=broad-except
+            fp = f"error:{exc}"
+        _append_csv(
+            output_dir / "checkpoint_index.csv",
+            [{
+                "epoch": epoch, "event": event, "checkpoint_path": str(path),
+                "model_fingerprint": fp, "weights_source": weights_source,
+                "run_tag": run_tag,
+            }],
+        )
+
+    def _benchmark_fn(
+        epoch: int, model: "torch.nn.Module", weights_source: str = "unknown"
+    ) -> None:
+        try:
+            fingerprint = model_fingerprint(model)
+        except Exception as exc:  # pylint: disable=broad-except
+            fingerprint = f"error:{exc}"
+        summary_rows: List[Dict] = []
         logging.info(f"\n{'═'*65}")
         logging.info(
             f"AdsorptionBenchmark — Epoch {epoch}  "
-            f"({len(loaded)} system(s), {len(ALL_COMBOS)} combos each)"
+            f"({len(loaded)} system(s), {len(ALL_COMBOS)} combos each)  "
+            f"model_fingerprint={fingerprint} weights={weights_source}"
         )
 
         # Build MACECalculator from current in-memory model weights
@@ -810,6 +964,12 @@ def make_adsorption_benchmark_fn(
                     continue
 
                 df["system"] = sys_name
+                df["epoch"] = epoch
+                df["model_fingerprint"] = fingerprint
+                df["weights_source"] = weights_source
+                df["run_tag"] = run_tag
+                df["site_subset"] = sys_info["site_subset"]
+                df["hartree_to_ev"] = hartree_to_ev
 
                 valid = df.dropna(subset=["error_eV"])
                 if len(valid) > 0:
@@ -820,6 +980,14 @@ def make_adsorption_benchmark_fn(
                         f"    [{combo_tag}]  "
                         f"MAE={mae:.3f} eV  RMSE={rmse:.3f} eV  Max={max_err:.3f} eV"
                     )
+                    summary_rows.append({
+                        "epoch": epoch, "system": sys_name, "combo": combo_tag,
+                        "n_sites": int(len(valid)), "MAE_eV": mae, "RMSE_eV": rmse,
+                        "max_abs_error_eV": max_err,
+                        "model_fingerprint": fingerprint,
+                        "weights_source": weights_source, "run_tag": run_tag,
+                        "site_subset": sys_info["site_subset"],
+                    })
 
                 # Per-system per-combo CSV and plot
                 csv_path = sys_out / f"adsorption_benchmark_epoch{epoch:04d}_{combo_tag}.csv"
@@ -840,6 +1008,7 @@ def make_adsorption_benchmark_fn(
             )
 
         if not combo_system_dfs:
+            _append_csv(output_dir / "adsorption_benchmark_summary.csv", summary_rows)
             return
 
         # ── Cross-system summary ─────────────────────────────────────────────
@@ -859,6 +1028,22 @@ def make_adsorption_benchmark_fn(
                     )
                 all_epoch_dfs.append(df)
 
+            pooled = pd.concat(
+                [d.dropna(subset=["error_eV"]) for _, d in sys_df_pairs],
+                ignore_index=True,
+            )
+            if len(pooled) > 0:
+                summary_rows.append({
+                    "epoch": epoch, "system": "__all__", "combo": combo_tag,
+                    "n_sites": int(len(pooled)),
+                    "MAE_eV": pooled["error_eV"].abs().mean(),
+                    "RMSE_eV": float(np.sqrt((pooled["error_eV"] ** 2).mean())),
+                    "max_abs_error_eV": pooled["error_eV"].abs().max(),
+                    "model_fingerprint": fingerprint,
+                    "weights_source": weights_source, "run_tag": run_tag,
+                    "site_subset": ";".join(sorted({i["site_subset"] for i in loaded})),
+                })
+
             # Cross-system parity plot per combo
             cross_plot = output_dir / f"adsorption_benchmark_epoch{epoch:04d}_{combo_tag}_all_systems.png"
             save_multi_system_parity_plot(sys_df_pairs, cross_plot, combo_tag=combo_tag)
@@ -872,5 +1057,8 @@ def make_adsorption_benchmark_fn(
             logging.info(
                 f"  Grand combined CSV: adsorption_benchmark_epoch{epoch:04d}_all.csv"
             )
+        _append_csv(output_dir / "adsorption_benchmark_summary.csv", summary_rows)
 
+    _benchmark_fn.record_checkpoint = _record_checkpoint
+    _benchmark_fn.accepts_weights_source = True
     return _benchmark_fn

@@ -7,6 +7,7 @@
 from copy import deepcopy
 from typing import Optional, Sequence
 
+import numpy as np
 import torch.utils.data
 
 from mace.tools import (
@@ -434,8 +435,18 @@ class AtomicData(torch_geometric.data.Data):
         # (1=fixed/constrained, 0=free). This must be added before the generic loop
         # below so it is not subject to the automatic unsqueeze(-1) reshaping.
         if config.properties.get("fixed") is not None:
+            fixed_arr = np.asarray(config.properties["fixed"])
+            if fixed_arr.ndim == 2 and fixed_arr.shape[1] == 1:
+                fixed_arr = fixed_arr[:, 0]
+            if fixed_arr.shape != (num_atoms,):
+                raise ValueError(
+                    f"Per-atom array 'fixed' has shape {fixed_arr.shape}, expected "
+                    f"({num_atoms},) for a configuration with {num_atoms} atoms "
+                    f"(config_type={config.config_type!r}). 'fixed' must be one "
+                    "integer/bool flag per atom (1/True = fixed, 0/False = free)."
+                )
             cls_kwargs["fixed"] = torch.tensor(
-                config.properties["fixed"], dtype=torch.long
+                fixed_arr.astype(np.int64), dtype=torch.long
             )
         else:
             cls_kwargs["fixed"] = torch.zeros(num_atoms, dtype=torch.long)
@@ -443,8 +454,22 @@ class AtomicData(torch_geometric.data.Data):
         # Explicitly handle per-atom force weight: store as [n_atoms, 1] tensor.
         # Default to 1.0 for all atoms if not present (e.g. pt_head replay data).
         if config.properties.get("atom_forces_weight") is not None:
+            afw_arr = np.asarray(config.properties["atom_forces_weight"], dtype=float)
+            if afw_arr.ndim == 2 and afw_arr.shape[1] == 1:
+                afw_arr = afw_arr[:, 0]
+            if afw_arr.shape != (num_atoms,):
+                raise ValueError(
+                    f"Per-atom array 'atom_forces_weight' has shape {afw_arr.shape}, "
+                    f"expected ({num_atoms},) for a configuration with {num_atoms} "
+                    f"atoms (config_type={config.config_type!r})."
+                )
+            if not np.all(np.isfinite(afw_arr)) or np.any(afw_arr < 0):
+                raise ValueError(
+                    "'atom_forces_weight' must be finite and non-negative "
+                    f"(config_type={config.config_type!r})."
+                )
             cls_kwargs["atom_forces_weight"] = torch.tensor(
-                config.properties["atom_forces_weight"], dtype=torch.get_default_dtype()
+                afw_arr, dtype=torch.get_default_dtype()
             ).unsqueeze(-1)
         else:
             cls_kwargs["atom_forces_weight"] = torch.ones(

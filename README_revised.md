@@ -48,35 +48,39 @@ else:
 
 #### `mace/modules/loss.py`
 
-新增辅助函数 `_get_free_atom_mask()`，在所有损失函数中：
+辅助函数 `get_free_atom_mask()`（旧名 `_get_free_atom_mask` 保留为别名）、
+`get_atom_forces_weight()` 与 `_reduce_masked()`（空张量安全的归约；DDP 下即使
+本 rank 的 batch 全是固定原子也参与 all_reduce，不会死锁）。
 
-- **排除固定原子**：`fixed==1` 的原子不参与力损失计算
-- **应用逐原子权重**：吸附质原子可赋予更高权重
+**默认损失（`--loss weighted`，即论文训练所用）的力项**：
 
-影响的损失函数类：`WeightedEnergyForcesLoss`、`WeightedHuberEnergyForcesStressLoss`、`UniversalLoss`。
-
-```python
-def _get_free_atom_mask(ref: Batch) -> Optional[torch.Tensor]:
-    """返回自由原子的布尔掩码 [n_atoms]，无 fixed 字段时返回 None。"""
-    if hasattr(ref, "fixed") and ref.fixed is not None:
-        fixed = ref.fixed
-        if fixed.dim() > 1:
-            fixed = fixed.squeeze(-1)
-        return fixed == 0
-    return None
 ```
+L_F = 1/(3·N_free) · Σ_{i∈free} Σ_{a=x,y,z} w_c(i) · wF_c(i) · w_i · (F_ref[i,a] − F_pred[i,a])²
+```
+
+`w_c` = 构型权重 `weight`，`wF_c` = 构型力权重 `forces_weight`，`w_i` = `atom_forces_weight`；
+N_free 为 batch 中所有构型的自由原子数（权重不重新归一化）。总损失
+`L = energy_weight · L_E + forces_weight · L_F`，其中
+`L_E = mean_c[ w_c · wE_c · ((E_ref − E_pred)/N_atoms,c)² ]`（与上游相同，能量项不受 fixed 影响）。
+
+各损失对 `fixed` / `atom_forces_weight` 的支持（`--loss` 名称）：
+
+| 损失 | fixed 掩码 | atom_forces_weight |
+|---|---|---|
+| `weighted`(默认), `forces_only`, `stress`, `virials`, `energy_forces_dipole`（`mean_squared_error_forces`） | 是 | 乘在平方误差上 (×w_i) |
+| `l1l2energyforces`（`mean_normed_error_forces`） | 是 | 乘在逐原子误差范数上 (×w_i)；上游本就不用构型权重，未改 |
+| `conditional_mse_forces`（无损失类调用） | 是 | ×w_i |
+| `huber`（`WeightedHuberEnergyForcesStressLoss`） | 是 | 乘在逐元素 Huber 损失上 (×w_i)；权重全为 1 时走上游原代码路径 |
+| `universal`（多头微调时强制使用） | 是 | **输入缩放**：huber(w_c·w_i·F_ref, w_c·w_i·F_pred)，与上游对构型 `forces_weight` 的处理一致；二次区相当于 (w_c·w_i)²，且分段阈值作用于加权后的参考力 |
 
 #### `mace/tools/train.py`（`MACELoss.update`）
 
-验证指标（RMSE/MAE）同样只统计自由原子的力误差：
-
-```python
-if hasattr(batch, "fixed") and batch.fixed is not None:
-    free_mask = batch.fixed.squeeze(-1) == 0
-    ref_forces = batch.forces[free_mask]
-    pred_forces = output["forces"][free_mask]
-    # 只用自由原子计算 RMSE/MAE
-```
+验证/测试指标（力 MAE/RMSE/q95）只统计同时满足以下条件的原子的力分量：
+(i) 自由原子（`fixed==0`）；(ii) 所属构型 `weight·forces_weight > 0`（与上游
+`filter_nonzero_weight` 相同的构型过滤；1ee6ff3 版本在有 `fixed` 字段时跳过了这一过滤，
+而 `AtomicData` 总会生成 `fixed`，因此该过滤实际上从未生效——已修复）。
+`fs`（仅用于相对误差）只按固定原子掩码过滤，与上游不按权重过滤 `fs` 一致。
+所有张量展平为一维，含/不含 `fixed` 的 batch 可以拼接。
 
 #### `mace/tools/scripts_utils.py`
 
@@ -540,3 +544,27 @@ AdsorptionBenchmark — Epoch 3  (4 system(s), 8 combos each)
 4. `ads_mode=relax` 的 4 种组合会在 CPU 上做 ASE 弛豫，耗时较长；可通过提高 `--eval_interval` 降低调用频率。
 5. EMA 启用时，基准测试使用 EMA 平均后的模型权重。
 6. 多系统模式中，不同吸附质（CO、CO2、H）必须各自提供独立的气相参考目录（`gas_dir`），不可共用。同种吸附质的不同表面可以共用同一个 `gas_dir`。
+7. 基准测试**只做报告**：库内不会用吸附能误差选择 epoch、早停或保存检查点（这些都基于验证集 loss）。若事后按吸附能误差挑选 epoch，相当于在基准集上做模型选择，需在论文中说明。
+8. 默认 `keep_checkpoints=False / save_all_checkpoints=False` 时只保留验证 loss 最低的检查点；导出的 `*.model`（LoRA 已合并）来自该检查点。其余 epoch 的基准结果没有对应的模型文件。
+
+---
+
+## jctc-repro 分支新增（可复现性）
+
+- 每个基准 CSV 增加列：`epoch`、`model_fingerprint`（模型 state_dict 的 SHA-256 前 16 位）、
+  `weights_source`（`ema`/`raw`）、`run_tag`、`site_subset`、`hartree_to_ev`。
+- `{output_dir}/adsorption_benchmark_summary.csv`：每个 epoch / 体系 / 组合的 n_sites、MAE、RMSE、最大误差（另含 `__all__` 汇总行）。
+- `{output_dir}/checkpoint_index.csv`：训练中每次写检查点（以及最终导出 `*.model`）时记录 epoch、路径与同一指纹，
+  可据此把基准结果行与磁盘上的模型对应起来（注意：LoRA 合并后的 `*.model` 指纹不同，这里记录的是其来源检查点的指纹）。
+- 选点评估（默认行为不变，仍评估全部 `opt_*`）：
+  - `--adsorption_sites=opt_3,opt_7`：对所有体系只评估这些点（也接受 `site_03` 或 `3`）；
+  - `--adsorption_sites_key=valid_sites`：使用配置文件中每个体系的 `valid_sites` 字段（例如留出的测试点），没有该字段的体系跳过；
+  - 配置中每个体系也可直接写 `"sites": [...]`。
+  未知点名会报错，避免拼写错误悄悄缩小评估集。
+- `--adsorption_hartree_to_ev`（默认 27.2114，保持旧结果可复现）。训练数据 `build_dataset.py` 使用的是
+  27.211386245988（CODATA 2018）。在 `slab-dft` / `gas-dft` 组合中，MLFF 总能量与按本常数换算的 DFT 参考能量相减，
+  两者不一致会给每个吸附能误差（MLFF − DFT）引入 `E_total[Ha] × (27.211386246 − 27.2114)` 的系统偏差。
+  E_total 为负（吸附结构总能量），系数差为负（−1.375e-5 eV/Ha），故偏差为正：例如 E_total ≈ −2400 Ha 时约 +0.033 eV。
+  论文 5 个训练任务（slab-dft_gas-dft_sp）的逐点偏差均值为 +0.058 ~ +0.090 eV（最大 +0.125 eV）。
+  建议与训练数据保持一致：`--adsorption_hartree_to_ev=27.211386245988`。
+- `--adsorption_combos` 现在同时接受逗号分隔字符串或列表。
