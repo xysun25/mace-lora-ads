@@ -73,6 +73,7 @@ from mace.tools.scripts_utils import (
     remove_pt_head,
     setup_wandb,
 )
+from mace.tools.adsorption_benchmark import make_adsorption_benchmark_fn
 from mace.tools.tables_utils import create_error_table
 from mace.tools.utils import AtomicNumberTable
 
@@ -939,6 +940,93 @@ def run(args) -> None:
                 "Please install it to use XPU device."
             )
 
+    # Build adsorption benchmark callback if requested
+    def _parse_adsorption_combos(spec):
+        """Split a comma-separated --adsorption_combos string into a list of tags (or None)."""
+        if not spec:
+            return None
+        tags = [t.strip() for t in spec.split(",") if t.strip()]
+        return tags or None
+
+    adsorption_benchmark_fn = None
+    if getattr(args, "adsorption_benchmark", False) or getattr(args, "adsorption_benchmark_config", None) is not None:
+        ads_output_dir = getattr(args, "adsorption_output_dir", None)
+        if ads_output_dir is None:
+            ads_output_dir = str(Path(args.results_dir) / "adsorption_benchmark")
+
+        # Multi-system mode: JSON config file
+        config_path = getattr(args, "adsorption_benchmark_config", None)
+        if config_path is not None:
+            import json
+            try:
+                with open(config_path) as f:
+                    systems = json.load(f)
+                required_keys = {"name", "surface_dir", "ads_dir"}
+                # A gas reference may be given as a single 'gas_dir' or a composite 'gas_refs' list.
+                bad = [
+                    s.get("name", f"entry#{i}")
+                    for i, s in enumerate(systems)
+                    if not required_keys.issubset(s) or not (s.get("gas_dir") or s.get("gas_refs"))
+                ]
+                if bad:
+                    logging.warning(
+                        f"Adsorption benchmark config: entries missing required keys "
+                        f"(name/surface_dir/ads_dir and one of gas_dir/gas_refs): {bad}. "
+                        "Benchmark will be disabled."
+                    )
+                else:
+                    adsorption_benchmark_fn = make_adsorption_benchmark_fn(
+                        systems=systems,
+                        output_dir=ads_output_dir,
+                        device=getattr(args, "adsorption_benchmark_device", "cpu"),
+                        fmax=getattr(args, "adsorption_fmax", 0.05),
+                        e_ref_slab=getattr(args, "adsorption_e_ref_slab", 0.0),
+                        e_ref_gas=getattr(args, "adsorption_e_ref_gas", 0.0),
+                        pred_ads=getattr(args, "pred_ads", False),
+                        combos=_parse_adsorption_combos(getattr(args, "adsorption_combos", None)),
+                    )
+            except Exception as exc:
+                logging.warning(
+                    f"Adsorption benchmark: failed to read config {config_path}: {exc}. "
+                    "Benchmark will be disabled."
+                )
+        else:
+            # Single-system (backward-compatible) mode
+            missing = [
+                name
+                for name, val in [
+                    ("--adsorption_surface_dir", getattr(args, "adsorption_surface_dir", None)),
+                    ("--adsorption_gas_dir", getattr(args, "adsorption_gas_dir", None)),
+                    ("--adsorption_ads_dir", getattr(args, "adsorption_ads_dir", None)),
+                ]
+                if val is None
+            ]
+            if missing:
+                logging.warning(
+                    f"Adsorption benchmark requested but required arguments are missing: "
+                    f"{missing}. Provide either --adsorption_benchmark_config (multi-system) "
+                    "or all three of --adsorption_surface_dir / --adsorption_gas_dir / "
+                    "--adsorption_ads_dir (single-system). Benchmark will be disabled."
+                )
+            else:
+                adsorption_benchmark_fn = make_adsorption_benchmark_fn(
+                    surface_dir=args.adsorption_surface_dir,
+                    gas_dir=args.adsorption_gas_dir,
+                    ads_dir=args.adsorption_ads_dir,
+                    output_dir=ads_output_dir,
+                    device=getattr(args, "adsorption_benchmark_device", "cpu"),
+                    fmax=getattr(args, "adsorption_fmax", 0.05),
+                    e_ref_slab=getattr(args, "adsorption_e_ref_slab", 0.0),
+                    e_ref_gas=getattr(args, "adsorption_e_ref_gas", 0.0),
+                    pred_ads=getattr(args, "pred_ads", False),
+                    combos=_parse_adsorption_combos(getattr(args, "adsorption_combos", None)),
+                )
+
+        if adsorption_benchmark_fn is not None:
+            logging.info(
+                f"Adsorption benchmark enabled — results will be saved to {ads_output_dir}"
+            )
+
     tools.train(
         model=model,
         loss_fn=loss_fn,
@@ -965,6 +1053,7 @@ def run(args) -> None:
         plotter=plotter,
         train_sampler=train_sampler,
         rank=rank,
+        adsorption_benchmark_fn=adsorption_benchmark_fn,
     )
 
     logging.info("")

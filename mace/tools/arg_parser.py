@@ -1093,6 +1093,106 @@ def build_default_arg_parser() -> argparse.ArgumentParser:
             "forces_weight",
         ],
     )
+
+    # Adsorption energy benchmark (run after each eval_interval epochs)
+    parser.add_argument(
+        "--adsorption_benchmark",
+        help="Enable per-epoch adsorption energy benchmark",
+        type=str2bool,
+        default=False,
+    )
+    parser.add_argument(
+        "--adsorption_benchmark_config",
+        help="Path to a JSON file defining one or more adsorption benchmark systems. "
+             "Each entry must have keys: name, surface_dir, gas_dir, ads_dir. "
+             "Example: [{\"name\": \"CO/100\", \"surface_dir\": \"...\", "
+             "\"gas_dir\": \"...\", \"ads_dir\": \"...\"}]. "
+             "When provided, takes precedence over --adsorption_surface_dir / "
+             "--adsorption_gas_dir / --adsorption_ads_dir.",
+        type=str,
+        default=None,
+    )
+    parser.add_argument(
+        "--adsorption_surface_dir",
+        help="Directory containing the clean slab CP2K output (*-pos-1.pdb) "
+             "for the adsorption benchmark (single-system mode).",
+        type=str,
+        default=None,
+    )
+    parser.add_argument(
+        "--adsorption_gas_dir",
+        help="Directory containing the gas-phase molecule CP2K output "
+             "for the adsorption benchmark (single-system mode).",
+        type=str,
+        default=None,
+    )
+    parser.add_argument(
+        "--adsorption_ads_dir",
+        help="Directory containing opt_* sub-directories with adsorption "
+             "structure CP2K outputs for the adsorption benchmark (single-system mode).",
+        type=str,
+        default=None,
+    )
+    parser.add_argument(
+        "--adsorption_output_dir",
+        help="Directory to save per-epoch adsorption benchmark CSVs and plots. "
+             "Defaults to <results_dir>/adsorption_benchmark/",
+        type=str,
+        default=None,
+    )
+    parser.add_argument(
+        "--adsorption_fmax",
+        help="Force convergence criterion (eV/Å) for benchmark relaxation",
+        type=float,
+        default=0.05,
+    )
+    parser.add_argument(
+        "--adsorption_benchmark_device",
+        help="Device for adsorption benchmark calculations (default: cpu to avoid "
+             "conflicts with training GPU)",
+        type=str,
+        default="cpu",
+    )
+    parser.add_argument(
+        "--adsorption_e_ref_slab",
+        help="Slab reference energy (eV) subtracted during energy-referenced training. "
+             "When nonzero, this offset is added back to the MLFF prediction of the "
+             "adsorption structure in DFT-reference benchmark modes so that DFT and MLFF "
+             "energies are on the same absolute scale. Default 0.0 (no correction).",
+        type=float,
+        default=0.0,
+    )
+    parser.add_argument(
+        "--adsorption_e_ref_gas",
+        help="Gas reference energy (eV) subtracted during energy-referenced training. "
+             "Applied analogously to --adsorption_e_ref_slab for the gas molecule. "
+             "Default 0.0 (no correction).",
+        type=float,
+        default=0.0,
+    )
+    parser.add_argument(
+        "--pred_ads",
+        help="When True, the model is trained to directly predict adsorption energies: "
+             "the training data contains only slab+adsorbate structures and "
+             "REF_energy = E_total - E_slab_ref - E_gas_ref (i.e. E_ads). "
+             "In this mode the adsorption benchmark skips all slab/gas MLFF calculations "
+             "and uses model.get_potential_energy(ads_structure) directly as E_ads_mlff. "
+             "Only sp and relax evaluation modes are run (2 combos instead of 8). "
+             "When False (default) the model predicts total energies and the standard "
+             "8-combo benchmark applies.",
+        type=str2bool,
+        default=False,
+    )
+    parser.add_argument(
+        "--adsorption_combos",
+        help="Comma-separated list of benchmark combinations to run, restricting the "
+             "default full set. Each tag has the form 'slab-{mlff,dft}_gas-{mlff,dft}_{sp,relax}' "
+             "(or 'pred_ads_{sp,relax}' when --pred_ads is set). "
+             "Example: --adsorption_combos=slab-dft_gas-dft_sp runs only that single combo. "
+             "Default None runs all combos (8 normally, 2 in pred_ads mode).",
+        type=str,
+        default=None,
+    )
     return parser
 
 
